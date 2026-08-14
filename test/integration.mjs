@@ -123,6 +123,32 @@ await check('release deactivates and unregisters its tool', async () => {
   assert.equal(ctx.tools.get('governor_demo_echo'), undefined)
 })
 
+// ── profile-installed capability: stable id + explicit metadata ─────────────
+await check('approval service is mounted for ask-mode', () => {
+  assert.ok(ctx.get('approval'), 'approval service missing')
+})
+
+await check('capability_list exposes the profile capability with a stable id', async () => {
+  const items = await ctx.capabilityGovernor.list(agent)
+  const profile = items.find((d) => d.id === 'demo.profile.echo')
+  assert.ok(profile, 'demo.profile.echo not listed')
+  assert.equal(profile.kind, 'profile')
+  assert.equal(profile.pluginId, 'demo-profile')
+  assert.equal(profile.risk, 'read')
+})
+
+await check('profile request grants already-active without starting anything', async () => {
+  await ctx.capabilityGovernor.setMode(agent, 'demo.profile.echo', 'auto')
+  const decision = await ctx.capabilityGovernor.request(agent, 'demo.profile.echo')
+  assert.equal(decision.status, 'granted', JSON.stringify(decision))
+  assert.equal(decision.runtimeStatus, 'already-active')
+})
+
+await check('profile release is an intent-only no-op', async () => {
+  const decision = await ctx.capabilityGovernor.release(agent, 'demo.profile.echo')
+  assert.equal(decision.status, 'released', JSON.stringify(decision))
+})
+
 console.log(results.join('\n'))
 const failed = results.filter((r) => r.startsWith('FAIL'))
 console.log(failed.length === 0 ? '\nINTEGRATION OK' : `\nINTEGRATION FAILED (${failed.length})`)

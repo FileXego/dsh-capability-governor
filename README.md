@@ -4,7 +4,11 @@ A human-model shared capability governor for DeepSeek Harness (DSH).
 
 > **Describe capability. Govern availability. Hide implementation.**
 
-This MVP deliberately manages **trusted, already-defined Dynamic Cordis plugins** only. It does not search npm, install unknown code, or replace DSH's plugin runtime.
+The governor manages two trusted provider kinds — **Dynamic Cordis plugins** and
+**profile-installed plugins** — and never searches npm, installs unknown code,
+or replaces DSH's plugin runtime. Profile plugins opt in by declaring
+`config.capabilities`, which also gives their capabilities stable ids that
+survive a restart.
 
 ## What it does
 
@@ -18,10 +22,12 @@ This MVP deliberately manages **trusted, already-defined Dynamic Cordis plugins*
 - Separates durable *intent* (policy mode) from observed runtime state.
 - Persists human intent through DSH's official `ctx.settings` seam (degrades to
   in-memory when no settings service is mounted).
-- Derives a small `risk` (`read` / `local-write` / `external-write`) and `tags`
-  per capability from structural metadata.
+- Discovers capabilities from two providers: `dynamicCordisRunner` (on-demand)
+  and the Loader (profile-installed, stable ids).
+- Reads explicit `capabilities: [...]` metadata first (Discovery level 1) and
+  falls back to structural inference for `risk` / `tags`.
+- Turns `ask` mode into a real one-shot approval via DSH's `ctx.approval`.
 - Serializes same-capability lifecycle operations without a global mutex.
-- Uses DSH's official `dynamicCordisRunner` for run/stop lifecycle.
 - Keeps the default mode at `ask`.
 - Does **not** add an extra LLM call.
 
@@ -30,7 +36,7 @@ This MVP deliberately manages **trusted, already-defined Dynamic Cordis plugins*
 | Mode | Human meaning | Model behavior |
 |---|---|---|
 | `off` | Disabled | Cannot activate |
-| `ask` | Human gate | Can request; receives approval-required |
+| `ask` | Human gate | Can request; a real one-shot `ctx.approval` prompt decides (falls back to `approval-required` with no answerer) |
 | `auto` | Model-managed | May activate and release |
 | `on` | Pinned on | Activated immediately; model cannot release |
 
@@ -47,6 +53,33 @@ The governor reports a separate runtime state:
 - `failed`
 
 For example, `mode=auto` with `state=inactive` is normal: the model is *allowed* to activate the capability, but it is not currently running.
+
+## Capability discovery
+
+Discovery is layered, explicit metadata first:
+
+1. **Explicit metadata** — a profile plugin declares `config.capabilities` in its
+   composition row; each declared id is stable and survives a restart:
+
+   ```yaml
+   - id: github
+     name: '@your-org/dsh-github'
+     config:
+       capabilities:
+         - id: github.pull_request.read
+           description: Read GitHub pull requests
+           risk: read
+         - id: github.pull_request.write
+           description: Modify GitHub pull requests
+           risk: external-write
+   ```
+
+2. **Structural inference** — otherwise the governor derives a single capability
+   per provider and infers `risk` (`read` / `local-write` / `external-write`)
+   and `tags` from the id/title/purpose.
+
+A profile plugin that declares no capabilities is not governed (it stays
+invisible to the model), so only opt-in plugins enter the capability surface.
 
 ## Requirements
 
@@ -145,19 +178,20 @@ No plugin-specific UI or activation adapter is required by the governor.
                    │
                    ▼
               ┌──────────┐
-Model tools ──▶│ Governor │
+Model tools ──▶│ Governor │◀── ctx.approval (ask mode)
               └────┬─────┘
                    │
             policy + reconcile
                    │
-                   ▼
-         DynamicCordisRuntime
-                   │
-                   ▼
-        DSH dynamicCordisRunner
+        ┌──────────┴──────────┐
+        ▼                     ▼
+DynamicCordisRuntime    ProfileRuntime
+        │                     │
+        ▼                     ▼
+DSH dynamicCordisRunner  DSH Loader (config.capabilities)
 ```
 
-There is one source of truth for decisions: the Governor. The runtime remains DSH's source of truth for actual plugin execution state.
+There is one source of truth for decisions: the Governor. Each runtime remains DSH's source of truth for actual plugin execution state.
 
 ## Complexity
 
@@ -171,7 +205,7 @@ There is one source of truth for decisions: the Governor. The runtime remains DS
 
 This release intentionally does **not** yet provide:
 
-- profile-installed plugin enable/disable projection;
+- runtime enable/disable of profile providers (profile release is intent-only);
 - lease/TTL/turn scopes;
 - semantic embedding search;
 - automatic provider ranking;
@@ -180,22 +214,19 @@ This release intentionally does **not** yet provide:
 
 Those can be added behind the same `CapabilityGovernorService` contract without changing the model-facing three-tool interface.
 
-> Note: persisted mode is keyed by capability id. Dynamic Cordis plugin ids are
-> minted per session, so their intent does not meaningfully outlive a restart;
-> the persistence mechanism is what matters and applies unchanged once a
-> capability has a stable id (e.g. a profile-installed provider).
-
 ## Integration test
 
 `test/integration.mjs` boots a real DSH profile (dsh-base +
-dsh-cordis-host-runner + this governor), creates an Agent, defines a host-only
-demo dynamic plugin, and drives `setMode(auto)` → `request` → real
-`dynamicCordisRunner.run` → tool appears → `release` → real `stop` → tool
-disappears. It is not part of `npm test`; see the file header for how to run it.
+dsh-cordis-host-runner + this governor + a demo profile provider), creates an
+Agent, then drives the full loop: a host-only demo dynamic plugin
+(`setMode(auto)` → `request` → real `dynamicCordisRunner.run` → tool appears →
+`release` → real `stop` → tool disappears), and a profile capability with a
+stable id (`list` → `request` granted already-active → `release` no-op). It is
+not part of `npm test`; see the file header for how to run it.
 
 ## Safety model
 
-`auto` only permits lifecycle control over code already known to the DSH Dynamic Cordis registry. Installation of new/untrusted code is outside the MVP and should remain a separate human trust boundary.
+`auto` only permits lifecycle control over already-trusted providers: code already defined in the DSH Dynamic Cordis registry, or plugins already installed in the profile. Installation of new/untrusted code is outside the governor and should remain a separate human trust boundary.
 
 ## Developer-preview note
 

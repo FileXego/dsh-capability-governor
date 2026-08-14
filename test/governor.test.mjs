@@ -7,6 +7,7 @@ function descriptor(id, overrides = {}) {
   return {
     id,
     pluginId: id,
+    kind: 'dynamic-cordis',
     title: id,
     description: `${id} capability`,
     risk: 'read',
@@ -45,10 +46,16 @@ class FakeRuntime {
 
 const AGENT = { session: { id: 'agent-1' } }
 
-function governor(descriptors) {
+function governor(descriptors, ctx) {
   const runtime = new FakeRuntime(descriptors)
-  const gov = new CapabilityGovernorService(new Context(), { runtime })
+  const gov = new CapabilityGovernorService(ctx ?? new Context(), { dynamicRuntime: runtime })
   return { gov, runtime }
+}
+
+function withApproval(outcome) {
+  const ctx = new Context()
+  ctx.provide('approval', { request: async () => outcome })
+  return ctx
 }
 
 test('off: model request is denied and cannot activate', async () => {
@@ -60,11 +67,35 @@ test('off: model request is denied and cannot activate', async () => {
   assert.equal(runtime.active.has('github'), false)
 })
 
-test('ask: model request returns approval-required without activating', async () => {
+test('ask without approval service returns approval-required', async () => {
   const { gov, runtime } = governor([descriptor('github')])
   const decision = await gov.request(AGENT, 'github')
   assert.equal(decision.status, 'approval-required')
   assert.equal(runtime.active.has('github'), false)
+})
+
+test('ask with allowed-once approval activates', async () => {
+  const runtime = new FakeRuntime([descriptor('github')])
+  const gov = new CapabilityGovernorService(withApproval('allowed-once'), { dynamicRuntime: runtime })
+  const decision = await gov.request(AGENT, 'github')
+  assert.equal(decision.status, 'granted')
+  assert.equal(runtime.active.has('github'), true)
+})
+
+test('ask with rejected approval denies', async () => {
+  const runtime = new FakeRuntime([descriptor('github')])
+  const gov = new CapabilityGovernorService(withApproval('rejected'), { dynamicRuntime: runtime })
+  const decision = await gov.request(AGENT, 'github')
+  assert.equal(decision.status, 'denied')
+  assert.equal(decision.reason, 'approval-rejected')
+  assert.equal(runtime.active.has('github'), false)
+})
+
+test('ask with unavailable approval falls back to approval-required', async () => {
+  const runtime = new FakeRuntime([descriptor('github')])
+  const gov = new CapabilityGovernorService(withApproval('unavailable'), { dynamicRuntime: runtime })
+  const decision = await gov.request(AGENT, 'github')
+  assert.equal(decision.status, 'approval-required')
 })
 
 test('auto: request activates then release deactivates', async () => {
@@ -150,12 +181,33 @@ test('list returns mode/state/risk/tags', async () => {
   assert.equal(items[0].mode, 'auto')
   assert.equal(items[0].state, 'inactive')
   assert.equal(items[0].risk, 'read')
+  assert.equal(items[0].kind, 'dynamic-cordis')
   assert.deepEqual(items[0].tags, ['github'])
+})
+
+test('list merges dynamic and profile capabilities by stable id', async () => {
+  const dynamic = new FakeRuntime([descriptor('dyn')])
+  const profile = new FakeRuntime([{
+    id: 'web.search',
+    pluginId: 'tool-web',
+    kind: 'profile',
+    title: 'Web search',
+    description: 'Search the web',
+    risk: 'read',
+    tags: ['web', 'search'],
+  }])
+  const gov = new CapabilityGovernorService(new Context(), { dynamicRuntime: dynamic, profileRuntime: profile })
+
+  const items = await gov.list(AGENT)
+  assert.deepEqual(items.map((i) => i.id).sort(), ['dyn', 'web.search'])
+  const web = items.find((i) => i.id === 'web.search')
+  assert.equal(web.kind, 'profile')
+  assert.equal(web.pluginId, 'tool-web')
 })
 
 test('concurrency: same-capability operations serialize', async () => {
   const runtime = new SlowRuntime([descriptor('github')])
-  const gov = new CapabilityGovernorService(new Context(), { runtime })
+  const gov = new CapabilityGovernorService(new Context(), { dynamicRuntime: runtime })
   await gov.setMode(AGENT, 'github', 'auto')
 
   const [first, second] = await Promise.all([
@@ -163,8 +215,6 @@ test('concurrency: same-capability operations serialize', async () => {
     gov.request(AGENT, 'github'),
   ])
 
-  // Without the per-capability lock the second request would race the first and
-  // also report a fresh activation. Serialization makes it observe the result.
   assert.equal(first.runtimeStatus, 'running')
   assert.equal(second.runtimeStatus, 'already-active')
   assert.equal(runtime.active.has('github'), true)

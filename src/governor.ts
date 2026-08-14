@@ -1,10 +1,12 @@
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { CapabilityPolicyStore, decideRelease, decideRequest } from './policy.js'
-import { DynamicCordisRuntime } from './runtime.js'
+import { DynamicCordisRuntime, ProfileRuntime } from './runtime.js'
 import { bindSettings } from './settings.js'
 import type {
+  CapabilityDescriptor,
   CapabilityGovernorConfig,
+  CapabilityKind,
   CapabilityMode,
   CapabilityReleaseDecision,
   CapabilityRequestDecision,
@@ -16,6 +18,16 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     capabilityGovernor: CapabilityGovernorService
   }
+}
+
+/** The slice of `ctx.approval` the governor consumes (optional capability). */
+interface ApprovalShape {
+  request(req: {
+    agent: Agent
+    toolName: string
+    reason?: string
+    signal?: AbortSignal
+  }): Promise<'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'>
 }
 
 function messageOf(error: unknown): string {
@@ -31,12 +43,15 @@ function messageOf(error: unknown): string {
  */
 export class CapabilityGovernorService extends Service {
   private readonly policy = new CapabilityPolicyStore('ask')
-  private readonly runtime: CapabilityRuntime
+  private readonly runtimes: Record<CapabilityKind, CapabilityRuntime>
   private readonly locks = new WeakMap<Agent, Map<string, Promise<unknown>>>()
 
   constructor(ctx: Context, config: CapabilityGovernorConfig = {}) {
     super(ctx, 'capabilityGovernor')
-    this.runtime = config.runtime ?? new DynamicCordisRuntime(ctx)
+    this.runtimes = {
+      'dynamic-cordis': config.dynamicRuntime ?? new DynamicCordisRuntime(ctx),
+      'profile': config.profileRuntime ?? new ProfileRuntime(ctx),
+    }
     // Settings is optional and may mount after this service; bind reactively so
     // persisted intent hydrates whenever the settings seam appears.
     ctx.inject(['settings'], (settingsCtx) => {
@@ -45,33 +60,40 @@ export class CapabilityGovernorService extends Service {
   }
 
   async list(agent: Agent, query?: string): Promise<CapabilityView[]> {
-    const descriptors = await this.runtime.list(agent)
-    const normalizedQuery = query?.trim().toLowerCase()
+    const descriptors: CapabilityDescriptor[] = []
+    for (const runtime of Object.values(this.runtimes)) {
+      descriptors.push(...await runtime.list(agent))
+    }
 
+    // One capability per stable id, whichever provider published it last.
+    const byId = new Map<string, CapabilityDescriptor>()
+    for (const descriptor of descriptors) byId.set(descriptor.id, descriptor)
+
+    const normalizedQuery = query?.trim().toLowerCase()
     const selected = normalizedQuery
-      ? descriptors.filter((item) => {
+      ? [...byId.values()].filter((item) => {
           const haystack = `${item.id} ${item.title} ${item.description}`.toLowerCase()
           return haystack.includes(normalizedQuery)
         })
-      : descriptors
+      : [...byId.values()]
 
     return Promise.all(
       selected.map(async (item) => ({
         ...item,
         mode: this.policy.get(item.id),
-        state: await this.runtime.state(agent, item.id),
+        state: await this.runtimes[item.kind].state(agent, item.id),
       })),
     )
   }
 
   async get(agent: Agent, id: string): Promise<CapabilityView | undefined> {
-    const descriptor = await this.runtime.get(agent, id)
-    if (!descriptor) return undefined
+    const found = await this.findRuntime(agent, id)
+    if (!found) return undefined
 
     return {
-      ...descriptor,
-      mode: this.policy.get(id),
-      state: await this.runtime.state(agent, id),
+      ...found.descriptor,
+      mode: this.policy.get(found.descriptor.id),
+      state: await found.runtime.state(agent, id),
     }
   }
 
@@ -87,6 +109,17 @@ export class CapabilityGovernorService extends Service {
     return this.exclusive(agent, id, () => this.doSetMode(agent, id, mode))
   }
 
+  private async findRuntime(
+    agent: Agent,
+    id: string,
+  ): Promise<{ runtime: CapabilityRuntime; descriptor: CapabilityDescriptor } | undefined> {
+    for (const runtime of Object.values(this.runtimes)) {
+      const descriptor = await runtime.get(agent, id)
+      if (descriptor) return { runtime, descriptor }
+    }
+    return undefined
+  }
+
   private async doRequest(agent: Agent, id: string, signal?: AbortSignal): Promise<CapabilityRequestDecision> {
     const capability = await this.get(agent, id)
     if (!capability) {
@@ -97,39 +130,81 @@ export class CapabilityGovernorService extends Service {
       }
     }
 
-    switch (decideRequest(capability.mode)) {
-      case 'deny':
-        return {
-          status: 'denied',
-          capability,
-          reason: 'human-policy-off',
-          message: `Capability ${id} is disabled by human policy.`,
-        }
+    const decision = decideRequest(capability.mode)
 
-      case 'ask':
+    if (decision === 'deny') {
+      return {
+        status: 'denied',
+        capability,
+        reason: 'human-policy-off',
+        message: `Capability ${id} is disabled by human policy.`,
+      }
+    }
+
+    if (decision === 'ask') {
+      const approval = this.ctx.get('approval') as ApprovalShape | undefined
+      if (!approval) {
         return {
           status: 'approval-required',
           capability,
-          message: `Human approval is required. Run /capability ${id} auto for model-managed use, or /capability ${id} on to pin it on.`,
+          message: `Human approval is required for ${id}, but no approval service is mounted.`,
         }
+      }
 
-      case 'activate':
-        try {
-          const result = await this.runtime.activate(agent, id, signal)
-          const next = (await this.get(agent, id)) ?? capability
-          return {
-            status: 'granted',
-            capability: next,
-            runtimeStatus: result.status,
-          }
-        } catch (error) {
-          return {
-            status: 'failed',
-            capability,
-            reason: 'activation-failed',
-            message: messageOf(error),
-          }
+      let outcome: 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
+      try {
+        outcome = await approval.request({
+          agent,
+          toolName: 'capability_request',
+          reason: `Model requests capability ${id}.`,
+          ...(signal ? { signal } : {}),
+        })
+      } catch (error) {
+        return {
+          status: 'failed',
+          capability,
+          reason: 'runtime-failed',
+          message: messageOf(error),
         }
+      }
+
+      if (outcome === 'unavailable') {
+        return {
+          status: 'approval-required',
+          capability,
+          message: `Human approval is required for ${id}, but no approval answerer is available.`,
+        }
+      }
+
+      if (outcome !== 'allowed-once') {
+        return {
+          status: 'denied',
+          capability,
+          reason: 'approval-rejected',
+          message: outcome === 'rejected'
+            ? `Human approval was rejected for capability ${id}.`
+            : `Approval for capability ${id} was cancelled.`,
+        }
+      }
+      // approved once → fall through to activation
+    }
+
+    try {
+      const runtime = this.runtimes[capability.kind]
+      const result = await runtime.activate(agent, id, signal)
+      const next = (await this.get(agent, id)) ?? capability
+      return {
+        status: 'granted',
+        capability: next,
+        runtimeStatus: result.status,
+      }
+    } catch (error) {
+      return {
+        status: 'failed',
+        capability,
+        reason: 'activation-failed',
+        message: messageOf(error),
+      }
     }
   }
 
@@ -152,7 +227,7 @@ export class CapabilityGovernorService extends Service {
       }
     }
 
-    const result = await this.runtime.deactivate(agent, id)
+    const result = await this.runtimes[capability.kind].deactivate(agent, id)
     if (!result.ok) {
       const next = (await this.get(agent, id)) ?? capability
       // Stopping an already-stopped capability is idempotent from the governor's perspective.
@@ -176,9 +251,9 @@ export class CapabilityGovernorService extends Service {
 
     // Human intent reconciles immediately at the hard edges.
     if (mode === 'off') {
-      await this.runtime.deactivate(agent, id)
+      await this.runtimes[capability.kind].deactivate(agent, id)
     } else if (mode === 'on') {
-      await this.runtime.activate(agent, id)
+      await this.runtimes[capability.kind].activate(agent, id)
     }
 
     const next = await this.get(agent, id)

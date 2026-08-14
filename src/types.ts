@@ -11,21 +11,38 @@ export type RuntimeState =
 
 export type CapabilityRisk = 'read' | 'local-write' | 'external-write'
 
+/** Which provider runtime a capability's lifecycle belongs to. */
+export type CapabilityKind = 'dynamic-cordis' | 'profile'
+
 export function isCapabilityMode(value: unknown): value is CapabilityMode {
   return value === 'off' || value === 'ask' || value === 'auto' || value === 'on'
 }
 
+export function isCapabilityRisk(value: unknown): value is CapabilityRisk {
+  return value === 'read' || value === 'local-write' || value === 'external-write'
+}
+
 /**
  * The model-facing description of one capability. `id` is the stable governor
- * handle; `pluginId` is the implementation detail it currently maps to.
+ * handle (a plugin-declared id, or the provider id); `pluginId` names the
+ * provider; `kind` selects the runtime adapter.
  */
 export interface CapabilityDescriptor {
   id: string
   pluginId: string
+  kind: CapabilityKind
   title: string
   description: string
   risk: CapabilityRisk
   tags: readonly string[]
+}
+
+/** Explicit capability metadata a plugin may declare (Discovery level 1). */
+export interface ExplicitCapability {
+  id: string
+  title?: string
+  description?: string
+  risk?: CapabilityRisk
 }
 
 export interface CapabilityView extends CapabilityDescriptor {
@@ -49,7 +66,7 @@ export type CapabilityRequestDecision =
   | {
       status: 'denied'
       capability: CapabilityView
-      reason: 'human-policy-off'
+      reason: 'human-policy-off' | 'approval-rejected'
       message: string
     }
   | {
@@ -88,8 +105,8 @@ export type CapabilityReleaseDecision =
     }
 
 /**
- * The runtime seam the governor drives. `DynamicCordisRuntime` is the DSH
- * implementation; tests substitute a fake of the same shape.
+ * The runtime seam the governor drives. `DynamicCordisRuntime` and
+ * `ProfileRuntime` are the DSH implementations; tests substitute fakes.
  */
 export interface CapabilityRuntime {
   list(agent: Agent): Promise<CapabilityDescriptor[]>
@@ -104,5 +121,6 @@ export interface CapabilityRuntime {
 }
 
 export interface CapabilityGovernorConfig {
-  runtime?: CapabilityRuntime
+  dynamicRuntime?: CapabilityRuntime
+  profileRuntime?: CapabilityRuntime
 }

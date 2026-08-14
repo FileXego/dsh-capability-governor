@@ -35,7 +35,7 @@ capability_release
 | 模式 | 含义 | 模型权限 |
 |---|---|---|
 | `off` | 人明确禁用 | 不可启动 |
-| `ask` | 默认的人类闸门 | 可以请求，但需要人批准 |
+| `ask` | 默认的人类闸门 | 可以请求；通过官方 `ctx.approval` 弹出一次性批准（无应答方时回退为 `approval-required`） |
 | `auto` | 模型按任务动态管理 | 可以启动，也可以释放 |
 | `on` | 人固定开启 | 立即尝试启动，模型不能关闭 |
 
@@ -210,7 +210,7 @@ Capability enumeration/filter  O(N)
 
 ## MVP 0.1 暂时没有
 
-- Profile-installed plugin 的统一投影；
+- Profile provider 的运行时启停（profile 的 release 仅记录意图，不卸载 provider）；
 - Turn / Session / Profile Lease 与 TTL；
 - embedding 语义检索；
 - 多 Provider 自动排名；
@@ -220,7 +220,9 @@ Capability enumeration/filter  O(N)
 这些都可以以后挂在同一个 `CapabilityGovernorService` 后面，不需要改模型现在看到的三个工具。
 
 > 说明：Policy 意图（mode）已通过官方 `ctx.settings` 持久化。Dynamic Cordis
-> 的 plugin id 是每个 session 重新 mint 的，因此其 mode 无法在重启后真正恢复；持久化机制本身是通用的，一旦能力拥有稳定 id（例如 profile 安装的 provider）即可直接复用。
+> 的 plugin id 是每个 session 重新 mint 的，因此其 mode 无法在重启后真正恢复；
+> 而 profile 插件声明 `config.capabilities` 后，其 capability id 是稳定的，
+> 持久化意图即可真正跨重启生效。
 
 ## 当前状态
 
