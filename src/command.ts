@@ -25,7 +25,7 @@ export function registerCapabilityCommand(ctx: Context): void {
       if (tokens.length === 0 || tokens[0] === 'list') {
         const items = await ctx.capabilityGovernor.list(agent)
         if (items.length === 0) {
-          return { kind: 'success', text: 'No dynamic Cordis capabilities are currently defined for this agent session.' }
+          return { kind: 'success', text: 'No capabilities are currently defined for this agent session.' }
         }
         return {
           kind: 'success',

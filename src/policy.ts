@@ -54,6 +54,10 @@ export class CapabilityPolicyStore {
 
   async set(id: string, mode: CapabilityMode): Promise<void> {
     this.#modes.set(id, mode)
-    await this.#persist?.(id, mode)
+    try {
+      await this.#persist?.(id, mode)
+    } catch {
+      /* persistence is an enhancement; in-memory intent stands */
+    }
   }
 }

@@ -63,5 +63,19 @@
     "@types/node": "^22.0.0",
     "@deepseek-ai/dsh-session": ">=0.1.0-rc.5 <0.2.0"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/FileXego/dsh-capability-governor.git"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "cordis",
+    "capability-governance",
+    "agent",
+    "llm-tools",
+    "approval",
+    "plugin-lifecycle"
+  ]
 }

@@ -195,7 +195,7 @@ There is one source of truth for decisions: the Governor. Each runtime remains D
 
 ## Complexity
 
-- Policy lookup: average `O(1)` (`WeakMap` + `Map`).
+- Policy lookup: average `O(1)` (`Map`); per-capability serialization via `WeakMap` + `Map` locks.
 - Request/release policy decision: `O(1)` excluding DSH runtime work.
 - Capability listing/filtering: `O(N)` because enumeration must visit matching session plugins.
 - Extra model inference calls: `0`.

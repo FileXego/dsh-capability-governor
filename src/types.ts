@@ -50,13 +50,12 @@ export interface CapabilityView extends CapabilityDescriptor {
   state: RuntimeState
 }
 
-export type CapabilityActor = 'human' | 'model'
-
 export type CapabilityRequestDecision =
   | {
       status: 'granted'
       capability: CapabilityView
       runtimeStatus: 'already-active' | 'starting' | 'running' | 'awaiting-approval'
+      message?: string
     }
   | {
       status: 'approval-required'
@@ -66,7 +65,7 @@ export type CapabilityRequestDecision =
   | {
       status: 'denied'
       capability: CapabilityView
-      reason: 'human-policy-off' | 'approval-rejected'
+      reason: 'human-policy-off' | 'approval-rejected' | 'approval-cancelled'
       message: string
     }
   | {

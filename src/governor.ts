@@ -65,9 +65,11 @@ export class CapabilityGovernorService extends Service {
       descriptors.push(...await runtime.list(agent))
     }
 
-    // One capability per stable id, whichever provider published it last.
+    // One capability per stable id, first provider wins (matches findRuntime).
     const byId = new Map<string, CapabilityDescriptor>()
-    for (const descriptor of descriptors) byId.set(descriptor.id, descriptor)
+    for (const descriptor of descriptors) {
+      if (!byId.has(descriptor.id)) byId.set(descriptor.id, descriptor)
+    }
 
     const normalizedQuery = query?.trim().toLowerCase()
     const selected = normalizedQuery
@@ -180,7 +182,7 @@ export class CapabilityGovernorService extends Service {
         return {
           status: 'denied',
           capability,
-          reason: 'approval-rejected',
+          reason: outcome === 'cancelled' ? 'approval-cancelled' : 'approval-rejected',
           message: outcome === 'rejected'
             ? `Human approval was rejected for capability ${id}.`
             : `Approval for capability ${id} was cancelled.`,
@@ -197,6 +199,7 @@ export class CapabilityGovernorService extends Service {
         status: 'granted',
         capability: next,
         runtimeStatus: result.status,
+        ...(result.message ? { message: result.message } : {}),
       }
     } catch (error) {
       return {
@@ -227,7 +230,13 @@ export class CapabilityGovernorService extends Service {
       }
     }
 
-    const result = await this.runtimes[capability.kind].deactivate(agent, id)
+    let result: Awaited<ReturnType<CapabilityRuntime['deactivate']>>
+    try {
+      result = await this.runtimes[capability.kind].deactivate(agent, id)
+    } catch (error) {
+      const next = (await this.get(agent, id)) ?? capability
+      return { status: 'failed', capability: next, reason: 'runtime-failed', message: messageOf(error) }
+    }
     if (!result.ok) {
       const next = (await this.get(agent, id)) ?? capability
       // Stopping an already-stopped capability is idempotent from the governor's perspective.
@@ -273,7 +282,7 @@ export class CapabilityGovernorService extends Service {
     }
 
     const previous = byId.get(id) ?? Promise.resolve()
-    const run = previous.then(fn, fn)
+    const run = previous.then(fn)
     const tail = run.catch(() => {})
     byId.set(id, tail)
     tail.finally(() => {

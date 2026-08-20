@@ -21,6 +21,7 @@ class FakeRuntime {
     this.descriptors = new Map(descriptors.map((d) => [d.id, d]))
     this.active = new Set()
     this.failActivate = new Set()
+    this.failDeactivate = new Set()
     this.activateLog = []
     this.deactivateLog = []
   }
@@ -39,6 +40,7 @@ class FakeRuntime {
 
   async deactivate(_agent, id) {
     this.deactivateLog.push(id)
+    if (this.failDeactivate.has(id)) throw new Error('boom')
     this.active.delete(id)
     return { ok: true }
   }
@@ -226,3 +228,79 @@ class SlowRuntime extends FakeRuntime {
     return super.activate(agent, id)
   }
 }
+
+class AwaitingApprovalRuntime extends FakeRuntime {
+  async activate() {
+    return { status: 'awaiting-approval', message: 'pending host approval' }
+  }
+}
+
+test('auto: awaiting-approval runtime grants with message', async () => {
+  const runtime = new AwaitingApprovalRuntime([descriptor('github')])
+  const gov = new CapabilityGovernorService(new Context(), { dynamicRuntime: runtime })
+  await gov.setMode(AGENT, 'github', 'auto')
+  const decision = await gov.request(AGENT, 'github')
+  assert.equal(decision.status, 'granted')
+  assert.equal(decision.runtimeStatus, 'awaiting-approval')
+  assert.equal(decision.message, 'pending host approval')
+})
+
+test('ask with cancelled approval denies with approval-cancelled', async () => {
+  const runtime = new FakeRuntime([descriptor('github')])
+  const gov = new CapabilityGovernorService(withApproval('cancelled'), { dynamicRuntime: runtime })
+  const decision = await gov.request(AGENT, 'github')
+  assert.equal(decision.status, 'denied')
+  assert.equal(decision.reason, 'approval-cancelled')
+  assert.equal(runtime.active.has('github'), false)
+})
+
+test('failure: runtime deactivate throw becomes structured runtime-failed', async () => {
+  const { gov, runtime } = governor([descriptor('github')])
+  runtime.failDeactivate.add('github')
+  await gov.setMode(AGENT, 'github', 'auto')
+  await gov.request(AGENT, 'github')
+  const decision = await gov.release(AGENT, 'github')
+  assert.equal(decision.status, 'failed')
+  assert.equal(decision.reason, 'runtime-failed')
+  assert.equal(runtime.active.has('github'), true)
+})
+
+test('setMode off with rejecting persist still reconciles runtime', async () => {
+  let persistCalls = 0
+  const ctx = new Context()
+  ctx.provide('settings', {
+    register() {
+      return {
+        get: () => ({}),
+        update: async () => {
+          persistCalls += 1
+          throw new Error('persist boom')
+        },
+      }
+    },
+  })
+  const runtime = new FakeRuntime([descriptor('github')])
+  const gov = new CapabilityGovernorService(ctx, { dynamicRuntime: runtime })
+  await gov.setMode(AGENT, 'github', 'on')
+  assert.ok(persistCalls > 0, 'persist was attached and attempted')
+
+  const view = await gov.setMode(AGENT, 'github', 'off')
+  assert.equal(view.mode, 'off')
+  assert.equal(view.state, 'inactive')
+  assert.equal(runtime.deactivateLog.includes('github'), true)
+  assert.equal(runtime.active.has('github'), false)
+})
+
+test('id collision: list and get agree on first provider kind', async () => {
+  const dynamic = new FakeRuntime([descriptor('dup')])
+  const profile = new FakeRuntime([{ ...descriptor('dup'), kind: 'profile' }])
+  const gov = new CapabilityGovernorService(new Context(), { dynamicRuntime: dynamic, profileRuntime: profile })
+
+  const items = await gov.list(AGENT)
+  assert.equal(items.length, 1)
+  assert.equal(items[0].kind, 'dynamic-cordis')
+
+  const item = await gov.get(AGENT, 'dup')
+  assert.equal(item.kind, 'dynamic-cordis')
+  assert.equal(item.kind, items[0].kind)
+})
